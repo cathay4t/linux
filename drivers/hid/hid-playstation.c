@@ -32,6 +32,7 @@ static DEFINE_IDA(ps_player_id_allocator);
 enum PS_TYPE {
 	PS_TYPE_PS4_DUALSHOCK4,
 	PS_TYPE_PS5_DUALSENSE,
+	PS_TYPE_PS5_LINK_ADAPTER,
 };
 
 /* Base class for playstation devices. */
@@ -2861,6 +2862,112 @@ err:
 	return ERR_PTR(ret);
 }
 
+/*
+ * For PlayStation Link Adapter report headset connect status
+ */
+
+#define PS_LINK_FEATURE_REPORT_STATUS		0xb0
+#define PS_LINK_STATUS_PRESENT_OFFSET		39
+#define PS_LINK_STATUS_HEADSET_PRESENT		BIT(0)
+#define PS_LINK_POLL_MS				1000
+
+struct ps_link {
+	struct ps_device base;
+	struct input_dev *jack;
+	struct delayed_work poll_work;
+	bool prev_state_emitted;
+	bool prev_state;
+};
+
+static bool ps_link_read_status(struct ps_link *link, bool *present)
+{
+	struct hid_device *hdev = link->base.hdev;
+	u8 *buf;
+	int ret;
+
+	buf = kzalloc(64, GFP_KERNEL);
+	if (!buf)
+		return false;
+
+	ret = hid_hw_raw_request(hdev, PS_LINK_FEATURE_REPORT_STATUS, buf, 64,
+				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
+	if (ret < 0) {
+		/* The dongle may stall the GET when no headset is present. */
+		*present = false;
+		kfree(buf);
+		return true;
+	}
+
+	if (ret <= PS_LINK_STATUS_PRESENT_OFFSET) {
+		kfree(buf);
+		return false;
+	}
+
+	*present = !!(buf[PS_LINK_STATUS_PRESENT_OFFSET] &
+		      PS_LINK_STATUS_HEADSET_PRESENT);
+	kfree(buf);
+	return true;
+}
+
+static void ps_link_report_switches(struct ps_link *link, bool present)
+{
+	if (link->prev_state_emitted && present == link->prev_state)
+		return;
+
+	input_report_switch(link->jack, SW_HEADPHONE_INSERT, present);
+	input_report_switch(link->jack, SW_MICROPHONE_INSERT, present);
+	input_sync(link->jack);
+
+	link->prev_state = present;
+	link->prev_state_emitted = true;
+
+	hid_info(link->base.hdev, "Headset %s\n",
+		 present ? "connected" : "disconnected");
+}
+
+static void ps_link_poll_work(struct work_struct *work)
+{
+	struct ps_link *link = container_of(work, struct ps_link, poll_work.work);
+	bool present;
+
+	if (ps_link_read_status(link, &present))
+		ps_link_report_switches(link, present);
+
+	schedule_delayed_work(&link->poll_work, msecs_to_jiffies(PS_LINK_POLL_MS));
+}
+
+static void ps_link_remove(struct ps_device *ps_dev)
+{
+	struct ps_link *link = container_of(ps_dev, struct ps_link, base);
+
+	cancel_delayed_work_sync(&link->poll_work);
+}
+
+static struct ps_device *ps_link_create(struct hid_device *hdev)
+{
+	struct ps_link *link;
+
+	link = devm_kzalloc(&hdev->dev, sizeof(*link), GFP_KERNEL);
+	if (!link)
+		return ERR_PTR(-ENOMEM);
+
+	link->base.hdev = hdev;
+	link->base.player_id = U32_MAX;
+	spin_lock_init(&link->base.lock);
+	link->base.remove = ps_link_remove;
+	hid_set_drvdata(hdev, link);
+
+	link->jack = ps_headset_jack_create(hdev);
+	if (IS_ERR(link->jack))
+		return ERR_CAST(link->jack);
+
+	INIT_DELAYED_WORK(&link->poll_work, ps_link_poll_work);
+	schedule_delayed_work(&link->poll_work, msecs_to_jiffies(PS_LINK_POLL_MS));
+
+	hid_info(hdev, "Registered PlayStation Link Adapter\n");
+	return &link->base;
+}
+
 static int ps_raw_event(struct hid_device *hdev, struct hid_report *report,
 			u8 *data, int size)
 {
@@ -2909,6 +3016,13 @@ static int ps_probe(struct hid_device *hdev, const struct hid_device_id *id)
 			ret = PTR_ERR(dev);
 			goto err_close;
 		}
+	} else if (id->driver_data == PS_TYPE_PS5_LINK_ADAPTER) {
+		dev = ps_link_create(hdev);
+		if (IS_ERR(dev)) {
+			hid_err(hdev, "Failed to create playstation link adapter.\n");
+			ret = PTR_ERR(dev);
+			goto err_close;
+		}
 	}
 
 	return ret;
@@ -2924,8 +3038,11 @@ static void ps_remove(struct hid_device *hdev)
 {
 	struct ps_device *dev = hid_get_drvdata(hdev);
 
-	ps_devices_list_remove(dev);
-	ps_device_release_player_id(dev);
+	/* PS Link adapters have neither controller list entries nor player IDs. */
+	if (dev->player_id != U32_MAX) {
+		ps_devices_list_remove(dev);
+		ps_device_release_player_id(dev);
+	}
 
 	if (dev->remove)
 		dev->remove(dev);
@@ -2956,6 +3073,10 @@ static const struct hid_device_id ps_devices[] = {
 		.driver_data = PS_TYPE_PS5_DUALSENSE },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_SONY, USB_DEVICE_ID_SONY_PS5_CONTROLLER_2),
 		.driver_data = PS_TYPE_PS5_DUALSENSE },
+
+	/* Sony PlayStation Link Adapter */
+	{ HID_USB_DEVICE(USB_VENDOR_ID_SONY, USB_DEVICE_ID_SONY_PLAYSTATION_LINK_ADAPTER),
+		.driver_data = PS_TYPE_PS5_LINK_ADAPTER },
 	{ }
 };
 MODULE_DEVICE_TABLE(hid, ps_devices);
