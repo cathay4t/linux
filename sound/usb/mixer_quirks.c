@@ -4426,6 +4426,7 @@ int snd_usb_mixer_apply_create_quirk(struct usb_mixer_interface *mixer)
 #if IS_REACHABLE(CONFIG_INPUT)
 	case USB_ID(0x054c, 0x0ce6): /* Sony DualSense controller (PS5) */
 	case USB_ID(0x054c, 0x0df2): /* Sony DualSense Edge controller (PS5) */
+	case USB_ID(0x054c, 0x0ecc): /* Sony PlayStation Link Adapter */
 		err = snd_dualsense_controls_create(mixer);
 		break;
 #endif /* IS_REACHABLE(CONFIG_INPUT) */
